@@ -6,7 +6,6 @@ const EMPTY = 1, FILLED = 2;
 class Line {
   readonly stride: number;
   readonly base: number[] = [0];
-  readonly span: number[];
   readonly cells: Int32Array;
   readonly runs: number[];
   readonly empty: Float64Array;
@@ -17,8 +16,7 @@ class Line {
   constructor(cells: Int32Array, runs: number[]) {
     this.cells = cells;
     this.runs = runs;
-    this.span = runs.map((length, i) => length + Number(i + 1 < runs.length));
-    for (const length of this.span) this.base.push(this.base[this.base.length - 1] + length);
+    for (let i = 0; i < runs.length; i++) this.base.push(this.base[i] + runs[i] + Number(i + 1 < runs.length));
     this.stride = cells.length - this.base[runs.length] + 1;
     const states = (runs.length + 1) * this.stride;
     this.empty = new Float64Array(cells.length);
@@ -49,6 +47,7 @@ class Solver {
   bestCount = 0;
   left = 0;
   seed = 0;
+  learning?: Learning;
 
   constructor(width: number, rows: number[][], columns: number[][]) {
     this.width = width;
@@ -80,8 +79,18 @@ class Solver {
     }
   }
 
+  prepare(budget: number, attempt: number) {
+    this.left = budget;
+    this.seed = Math.imul(attempt + 1, 0x9e3779b9);
+    this.undo(0);
+    this.rowMessage.fill(0);
+    this.colMessage.fill(0);
+    for (let i = 0; i < this.lines.length; i++) this.enqueue(i);
+  }
+
   set(cell: number, value: number, source = -1) {
     this.grid[cell] = value;
+    this.learning?.record(cell, value, source, this.trail.length);
     this.trail.push(cell);
     const row = (cell / this.width) | 0, col = this.other[cell];
     if (row !== source) this.enqueue(row);
@@ -91,6 +100,7 @@ class Solver {
   undo(depth: number) {
     this.queue.length = 0;
     this.queued.fill(0);
+    if (this.learning) this.learning.checked = depth;
     while (this.trail.length > depth) {
       const cell = this.trail.pop()!;
       this.grid[cell] = 0;
@@ -102,23 +112,39 @@ class Solver {
   // minimum space used by earlier runs plus the number of optional blanks.
   scan(id: number, infer: boolean, incoming?: Float64Array, outgoing?: Float64Array, damping = 1) {
     const line = this.lines[id];
-    const { cells, runs, base, span, stride, forward, backward, weight } = line;
+    const { cells, runs, base, stride, forward, backward, weight } = line;
     const { values, blocked, prefix, white, black, cover } = this;
     const n = cells.length, m = runs.length, end = m * stride, last = stride - 1;
     this.left -= 80 + 10 * n + weight.length * (incoming ? 18 : 8);
     if (stride <= 0) return false;
+    prefix[0] = 1;
+    let open = 0;
     for (let i = 0; i < n; i++) {
       const cell = cells[i];
       values[i] = this.grid[cell];
+      if (!values[i]) open++;
       blocked[i + 1] = blocked[i] + Number(values[i] === EMPTY);
-      if (incoming) prefix[i + 1] = prefix[i] + incoming[cell];
+      if (incoming) prefix[i + 1] = values[i] ? prefix[i] : prefix[i] * Math.exp(incoming[cell]);
+    }
+    if (!open) {
+      if (incoming) return true;
+      this.stale[id] = 0;
+      let run = 0, index = 0;
+      for (let i = 0; i <= n; i++) {
+        if (i < n && values[i] === FILLED) run++;
+        else if (run) {
+          if (run !== runs[index++]) return false;
+          run = 0;
+        }
+      }
+      return index === m;
     }
     for (let j = 0, state = 0; j < m; j++) {
-      const run = runs[j], step = span[j], start = base[j];
+      const run = runs[j], separator = j + 1 < m, start = base[j];
       for (let g = 0; g < stride; g++, state++) {
         const pos = start + g, stop = pos + run;
-        weight[state] = blocked[stop] === blocked[pos] && (step === run || values[stop] !== FILLED)
-          ? (incoming ? Math.exp(prefix[stop] - prefix[pos]) : 1) : 0;
+        weight[state] = blocked[stop] === blocked[pos] && (!separator || values[stop] !== FILLED)
+          ? (incoming ? prefix[stop] / prefix[pos] : 1) : 0;
       }
     }
     forward.fill(0);
@@ -139,7 +165,7 @@ class Solver {
     else cover.fill(0, 0, n + 1);
     backward[end + last] = 1;
     for (let j = m; j >= 0; j--) {
-      const start = base[j], run = runs[j], step = span[j];
+      const start = base[j], run = runs[j], separator = j + 1 < m;
       for (let g = last, state = j * stride + last; g >= 0; g--, state--) {
         if (state === end + last) continue;
         const count = forward[state], pos = start + g;
@@ -154,7 +180,7 @@ class Solver {
         if (place) {
           const stop = pos + run;
           const ways = count * place;
-          if (step > run) white[stop] += ways;
+          if (separator) white[stop] += ways;
           if (incoming) {
             for (let i = pos; i < stop; i++) black[i] += ways;
           } else {
@@ -185,10 +211,18 @@ class Solver {
   }
 
   propagate() {
-    for (let i = 0; i < this.queue.length; i++) {
-      const id = this.queue[i];
-      this.queued[id] = 0;
-      if (this.left <= 0 || !this.scan(id, true)) return false;
+    let i = 0;
+    while (i < this.queue.length || (this.learning && this.learning.checked < this.trail.length)) {
+      if (this.left <= 0) return false;
+      if (this.learning && this.learning.checked < this.trail.length) {
+        if (!this.learning.check()) return false;
+      } else {
+        const id = this.queue[i++];
+        this.queued[id] = 0;
+        if (this.scan(id, true)) continue;
+        if (this.learning) this.learning.conflict = id;
+        return false;
+      }
     }
     this.queue.length = 0;
     if (this.trail.length > this.bestCount) {
@@ -208,8 +242,10 @@ class Solver {
   }
 
   candidates(count: number, belief: boolean, noise: number, probing: boolean) {
-    for (let i = 0; i < this.lines.length && this.left > 0; i++) {
-      if (this.stale[i]) this.scan(i, false);
+    if (!belief || probing) {
+      for (let i = 0; i < this.lines.length && this.left > 0; i++) {
+        if (this.stale[i]) this.scan(i, false);
+      }
     }
     this.left -= 30 * this.grid.length;
     const cells = new Int32Array(count).fill(-1);
@@ -242,6 +278,7 @@ class Solver {
   }
 
   beliefs(sweeps: number) {
+    // Alternate row and column factors, passing damped extrinsic log odds.
     const h = this.lines.length - this.width;
     for (let sweep = 0; sweep < sweeps; sweep++) {
       for (let id = 0; id < this.lines.length && this.left > 0; id++) {
@@ -251,13 +288,11 @@ class Solver {
     }
   }
 
-  search(budget: number, attempt: number, belief: boolean, probes: number) {
-    this.left = budget;
-    this.seed = Math.imul(attempt + 1, 0x9e3779b9);
-    this.undo(0);
-    this.rowMessage.fill(0);
-    this.colMessage.fill(0);
-    for (let i = 0; i < this.lines.length; i++) this.enqueue(i);
+  search(budget: number, attempt: number, belief: boolean, probes: number, pins?: Uint8Array) {
+    this.prepare(budget, attempt);
+    if (pins) {
+      for (let i = 0; i < pins.length; i++) if (pins[i]) this.set(i, pins[i]);
+    }
     let good = this.propagate(), guesses = 0;
     const branches: { depth: number; cell: number; alternate: number }[] = [];
     while (this.left > 0) {
@@ -271,8 +306,8 @@ class Solver {
       }
       const depth = this.trail.length;
       if (depth === this.grid.length) return true;
-      if (belief && (guesses & 7) === 0) this.beliefs(guesses ? 3 : 12);
-      const { cells, values } = this.candidates(probes || 1, belief, attempt ? (belief ? 1.3 : 0.65) : 0, probes > 0);
+      if (belief && (guesses & 1) === 0) this.beliefs(guesses ? 4 : 20);
+      const { cells, values } = this.candidates(probes || 1, belief, attempt ? (belief ? 0.25 : 0.65) : 0, probes > 0);
       if (this.left <= 0) break;
       let cell = cells[0], value = values[0], impact = -1;
       for (let i = 0; i < probes && this.left > 0 && cells[i] >= 0; i++) {
@@ -311,7 +346,21 @@ class Solver {
         good = this.propagate();
       }
     }
-    return false;
+    return this.bestCount === this.grid.length;
+  }
+
+  repair(radius: number, budget: number, attempt: number) {
+    // Release cells near unresolved regions and use the same exact search.
+    const pins = this.best.slice(), unknown = [];
+    for (let i = 0; i < pins.length; i++) if (!pins[i]) unknown.push(i);
+    for (const cell of unknown) {
+      const row = (cell / this.width) | 0, col = cell % this.width;
+      for (let r = Math.max(0, row - radius); r <= Math.min((pins.length / this.width) - 1, row + radius); r++) {
+        const reach = radius - Math.abs(row - r);
+        pins.fill(0, r * this.width + Math.max(0, col - reach), r * this.width + Math.min(this.width, col + reach + 1));
+      }
+    }
+    return this.search(budget, attempt, radius >= 5, radius >= 5 ? 0 : 6, pins);
   }
 
   output() {
@@ -325,6 +374,191 @@ class Solver {
   }
 }
 
+class Learning {
+  readonly solver: Solver;
+  readonly watched: number[][];
+  readonly clauses: number[][] = [];
+  readonly boundaries: number[] = [];
+  readonly level: Int32Array;
+  readonly source: Int32Array;
+  readonly position: Int32Array;
+  readonly seen: Int32Array;
+  readonly phase: Uint8Array;
+  readonly activity: Float64Array;
+  readonly bias: Float64Array;
+  checked = 0;
+  conflict = -1;
+  stamp = 0;
+  bump = 1;
+
+  constructor(solver: Solver) {
+    this.solver = solver;
+    const n = solver.grid.length;
+    this.watched = Array.from({ length: n * 2 }, () => []);
+    this.level = new Int32Array(n);
+    this.source = new Int32Array(n);
+    this.position = new Int32Array(n);
+    this.seen = new Int32Array(n);
+    this.phase = new Uint8Array(n);
+    this.activity = new Float64Array(n);
+    this.bias = new Float64Array(n);
+  }
+
+  record(cell: number, value: number, source: number, position: number) {
+    this.level[cell] = this.boundaries.length;
+    this.source[cell] = source;
+    this.position[cell] = position;
+    this.phase[cell] = value;
+  }
+
+  private add(clause: number[]) {
+    const index = this.clauses.length;
+    this.clauses.push(clause);
+    if (clause.length > 1) {
+      this.watched[clause[0]].push(index);
+      this.watched[clause[1]].push(index);
+    }
+    return -index - 2;
+  }
+
+  check() {
+    const { solver } = this;
+    const cell = solver.trail[this.checked++];
+    const literal = 2 * cell + (2 - solver.grid[cell]);
+    const links = this.watched[literal];
+    solver.left -= 8 + links.length * 20;
+    let i = 0;
+    while (i < links.length) {
+      const index = links[i], clause = this.clauses[index];
+      if (clause[0] === literal) [clause[0], clause[1]] = [clause[1], clause[0]];
+      const other = clause[0], value = solver.grid[other >> 1];
+      if (value === (other & 1) + 1) {
+        i++;
+        continue;
+      }
+      solver.left -= clause.length * 4;
+      let j = 2;
+      for (; j < clause.length; j++) {
+        const replacement = clause[j], value = solver.grid[replacement >> 1];
+        if (value !== (2 - (replacement & 1))) break;
+      }
+      if (j < clause.length) {
+        clause[1] = clause[j];
+        clause[j] = literal;
+        this.watched[clause[1]].push(index);
+        links[i] = links[links.length - 1];
+        links.pop();
+      } else {
+        if (value) {
+          this.conflict = -index - 2;
+          return false;
+        }
+        solver.set(other >> 1, (other & 1) + 1, -index - 2);
+        i++;
+      }
+    }
+    return true;
+  }
+
+  resolve() {
+    const { solver, position, level, seen } = this;
+    const depth = this.boundaries.length;
+    if (!depth || this.clauses.length >= 10000) return false;
+    const clause = [-1];
+    const stamp = ++this.stamp;
+    let open = 0, cursor = solver.trail.length, reason = this.conflict, pivot = -1;
+    let jump = 0;
+    // Resolve the most recent assignments until one current-level literal
+    // remains. A line reason uses its assignments from before the inference.
+    do {
+      const line = reason >= 0;
+      const dependencies = line ? solver.lines[reason].cells : this.clauses[-reason - 2];
+      solver.left -= 12 * dependencies.length;
+      for (let i = 0; i < dependencies.length; i++) {
+        const cell = line ? dependencies[i] : dependencies[i] >> 1;
+        if (!solver.grid[cell] || position[cell] >= cursor || seen[cell] === stamp || !level[cell]) continue;
+        seen[cell] = stamp;
+        this.activity[cell] += this.bump;
+        if (level[cell] === depth) open++;
+        else {
+          const literal = 2 * cell + (2 - solver.grid[cell]);
+          clause.push(literal);
+          if (level[cell] > jump) {
+            jump = level[cell];
+            clause[clause.length - 1] = clause[1];
+            clause[1] = literal;
+          }
+        }
+      }
+      do {
+        if (cursor === this.boundaries[depth - 1]) return false;
+        pivot = solver.trail[--cursor];
+      } while (seen[pivot] !== stamp);
+      reason = this.source[pivot];
+    } while (--open > 0);
+    const value = solver.grid[pivot] ^ 3;
+    clause[0] = 2 * pivot + value - 1;
+    solver.undo(this.boundaries[jump]);
+    this.boundaries.length = jump;
+    solver.set(pivot, value, this.add(clause));
+    this.bump *= 1.05;
+    if (this.bump > 1e100) {
+      this.bump *= 1e-100;
+      for (let i = 0; i < this.activity.length; i++) this.activity[i] *= 1e-100;
+    }
+    return true;
+  }
+
+  run(budget: number, attempt: number, useBelief: boolean) {
+    const { solver } = this;
+    solver.prepare(budget, attempt);
+    solver.learning = this;
+    let conflicts = 0, restart = 64, interval = 64, decisions = 0;
+    let good = solver.propagate();
+    while (solver.left > 0) {
+      if (!good) {
+        conflicts++;
+        if (!this.resolve()) break;
+        good = solver.propagate();
+        continue;
+      }
+      if (solver.trail.length === solver.grid.length) break;
+      if (conflicts >= restart && this.boundaries.length) {
+        solver.undo(this.boundaries[0]);
+        this.boundaries.length = 0;
+        interval = Math.ceil(interval * 1.35);
+        restart = conflicts + interval;
+      }
+      if (useBelief && (!decisions || (decisions % 24 === 0 && this.boundaries.length))) solver.beliefs(decisions ? 3 : 16);
+      if (!decisions) {
+        for (let i = 0; i < this.bias.length; i++) this.bias[i] = solver.random() * 0.1;
+      }
+      let cell = -1, max = -Infinity;
+      solver.left -= 16 * solver.grid.length;
+      for (let i = 0; i < solver.grid.length; i++) {
+        if (solver.grid[i]) continue;
+        const r = (i / solver.width) | 0, c = i % solver.width;
+        const a = solver.lines[r].empty[c], b = solver.lines[solver.other[i]].empty[r];
+        const confidence = useBelief ? Math.abs(solver.rowMessage[i] + solver.colMessage[i]) * 0.1 : Math.abs(a + b - 1);
+        const score = this.activity[i] + this.bump * (confidence + this.bias[i]) * 0.15;
+        if (score > max) {
+          cell = i;
+          max = score;
+        }
+      }
+      const r = (cell / solver.width) | 0, c = cell % solver.width;
+      const filled = useBelief ? solver.rowMessage[cell] + solver.colMessage[cell] > 0
+        : solver.lines[r].empty[c] + solver.lines[solver.other[cell]].empty[r] < 1;
+      this.boundaries.push(solver.trail.length);
+      solver.set(cell, this.phase[cell] || (filled ? FILLED : EMPTY));
+      decisions++;
+      good = solver.propagate();
+    }
+    solver.learning = undefined;
+    return solver.bestCount === solver.grid.length;
+  }
+}
+
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const puzzles = readdirSync(input, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(({ name }) => {
@@ -334,17 +568,44 @@ const puzzles = readdirSync(input, { withFileTypes: true }).filter(entry => entr
   const solver = new Solver(width, clues.slice(0, height), clues.slice(height));
   const dir = join(output, name);
   mkdirSync(dir, { recursive: true });
-  return { solver, file: join(dir, 'solution.txt'), solved: false, name };
-}).sort((a, b) => a.solver.grid.length - b.solver.grid.length || a.name.localeCompare(b.name));
+  return { solver, file: join(dir, 'solution.txt'), solved: false, repaired: 0, name };
+}).sort((a, b) => a.solver.grid.length - b.solver.grid.length || Number(a.name > b.name) - Number(a.name < b.name));
 
-for (let attempt = 0; attempt < 8; attempt++) {
+// The shared ceiling includes both weighted and unweighted line passes and
+// leaves room for variation in execution speed without consulting a clock.
+let work = 7_500_000_000;
+for (const puzzle of puzzles) {
+  const { solver, file } = puzzle;
+  const large = solver.grid.length >= 3000;
+  const budget = large ? 250_000_000 : 100_000_000;
+  puzzle.solved = large ? new Learning(solver).run(budget, 0, true) : solver.search(budget, 0, false, 8);
+  work -= budget - solver.left;
+  writeFileSync(file, solver.output());
+}
+
+for (let round = 0; round < 4 && work > 0; round++) {
   for (const puzzle of puzzles) {
-    if (puzzle.solved) continue;
-    const { solver } = puzzle;
-    const small = solver.grid.length < 1000;
-    const belief = attempt % 3 === 1;
-    const probes = belief ? 0 : (attempt % 3 === 0 ? 8 : 24);
-    puzzle.solved = solver.search(small ? 25_000_000 : 100_000_000, attempt, belief, probes);
-    if (attempt === 0 || puzzle.solved || attempt === 7) writeFileSync(puzzle.file, solver.output());
+    if (puzzle.solved || work <= 0) continue;
+    const { solver, file } = puzzle;
+    if (solver.bestCount > puzzle.repaired && solver.bestCount >= solver.grid.length * 0.86) {
+      for (const radius of [2, 4, 7, 11, 17]) {
+        const budget = Math.min(work, 120_000_000);
+        puzzle.solved = solver.repair(radius, budget, round < 2 ? 0 : round);
+        work -= budget - solver.left;
+        if (puzzle.solved || work <= 0) break;
+      }
+      puzzle.repaired = solver.bestCount;
+    }
+    if (!puzzle.solved && work > 0) {
+      const budget = Math.min(work, round === 0 ? 1_200_000_000 : 800_000_000);
+      puzzle.solved = round === 1
+        ? new Learning(solver).run(budget, 1, false)
+        : solver.search(budget, round, true, 0);
+      work -= budget - solver.left;
+    }
+    if (puzzle.solved) writeFileSync(file, solver.output());
   }
+}
+for (const { solved, file, solver } of puzzles) {
+  if (!solved) writeFileSync(file, solver.output());
 }
